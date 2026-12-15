@@ -61,9 +61,9 @@ _（截图待补充）_
 ### 方式一：使用打包好的发行版（推荐）
 
 1. 下载/解压发行包，得到 `LocalTranslator\` 文件夹
-2. 双击 `LocalTranslator.exe`
-3. 首次启动会自动拉起内置推理服务（约 8–10 秒），右上角状态变为「服务就绪」
-4. 按 `Alt+Q` 框选翻译，或 `Alt+R` 开启实时翻译
+2. 将额外下载的hy3模型放入models文件夹
+3. 双击 `LocalTranslator.exe`
+4. 首次启动会自动拉起内置推理服务（约 8–10 秒），右上角状态变为「服务就绪」
 
 > 注意：**必须整个文件夹一起移动**，只拿 exe 出来无法运行。
 > 详细操作见发行包内的 `使用说明.txt`。
@@ -92,7 +92,7 @@ CAM++，许可均为 MIT/Apache-2.0）；**不包含**翻译模型、Cohere ASR 
 模型与运行库的许可证见 [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES.md) 和
 [`licenses/`](licenses/README.md)。
 
-运行前需要在程序目录下准备：
+运行前需要确保程序目录下：
 
 ```
 LocalTranslator\

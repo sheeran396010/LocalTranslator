@@ -23,6 +23,8 @@ from PySide6.QtWidgets import QApplication
 
 import capture
 import live as live_mod
+import paths
+import server
 import settings as settings_mod
 
 OUT = r"E:\Ai\_downloads\uitest_log.txt"
@@ -84,7 +86,9 @@ def main() -> int:
     CFG_PATH.unlink(missing_ok=True)
     app = QApplication(sys.argv)
     cfg = settings_mod.Settings(CFG_PATH)
-    win = ui_main.MainWindow(cfg)
+    port, note = server.resolve_port(paths.DEFAULT_PORT)
+    rec(f"推理端口: {port}" + (f"（{note}）" if note else ""))
+    win = ui_main.MainWindow(cfg, f"http://127.0.0.1:{port}", port, note)
     win.show()
     cp, tp = win.capture_page, win.text_page
     rec("主窗口已显示（FluentWindow，两个按钮 + 状态徽标）")

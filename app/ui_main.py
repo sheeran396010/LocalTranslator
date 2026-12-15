@@ -1,46 +1,30 @@
 # -*- coding: utf-8 -*-
-"""Fluent 界面层：截图翻译 / 实时监听 / 文本翻译 + 设置持久化。
-
-依赖 qfluentwidgets（PySide6-Fluent-Widgets，GPLv3）。
-本模块只在 GUI 运行时导入，--selftest 不会加载它。
-"""
+"""主窗口：截图翻译 / 语音翻译 / 历史 / 设置 四页，串起线程、浮窗、快捷键与历史。"""
 from __future__ import annotations
 
+import re
+import sys
+import threading
 import time
 import traceback
+from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import (
-    QApplication,
-    QHBoxLayout,
-    QLabel,
-    QSplitter,
-    QVBoxLayout,
-    QWidget,
-)
+from PySide6.QtGui import QGuiApplication, QKeySequence, QShortcut
+from PySide6.QtWidgets import QWidget
 from qfluentwidgets import (
-    BodyLabel,
-    CaptionLabel,
-    ComboBox,
     FluentIcon as FIF,
     FluentWindow,
     InfoBar,
     InfoBarPosition,
-    ListWidget,
-    PlainTextEdit,
-    PrimaryPushButton,
-    PushButton,
-    Slider,
-    StrongBodyLabel,
-    SwitchButton,
-    TextBrowser,
     Theme,
     setTheme,
     setThemeColor,
 )
 
 import capture
+import history as history_mod
+import hotkeys as hotkeys_mod
 import langs
 import layout
 import live
@@ -49,38 +33,50 @@ import paths
 import server
 import settings as settings_mod
 import translate
+from cancel import Cancelled
+from float_panel import ResultPanel
 from overlay import Overlay
+from ui_asr import AsrPage
+from ui_capture import CapturePage
+from ui_history import HistoryPage
+from ui_settings import SettingsPage
 
-PORT = paths.DEFAULT_PORT
-BASE_URL = f"http://127.0.0.1:{PORT}"
+DEFAULT_PORT = paths.DEFAULT_PORT
 
-PILL_STYLE = {
-    "wait": "background:#332a10;color:#e3c06a;border-radius:9px;padding:3px 10px;font-size:12px;",
-    "ok": "background:#12351f;color:#6ccb5f;border-radius:9px;padding:3px 10px;font-size:12px;",
-    "err": "background:#3b1c1f;color:#ff99a4;border-radius:9px;padding:3px 10px;font-size:12px;",
-}
+# 单实例互斥体句柄：进程存活期间必须一直被引用，否则句柄被回收、互斥体就失效了
+_MUTEX = None
 
 
 # ---------------------------------------------------------------- 后台线程
 class Pipeline(QThread):
-    """单次截图翻译。"""
+    """单次框选翻译。"""
 
     done = Signal(dict)
     failed = Signal(str)
 
-    def __init__(self, image, target, base):
+    def __init__(self, image, target, base, cancel=None):
         super().__init__()
         self.image = image
         self.target = target
         self.base = base
+        self._cancel = cancel or threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel.set()
 
     def run(self) -> None:  # noqa: D401
         try:
             t0 = time.perf_counter()
             lines, src_lang = ocr.recognize_auto(self.image)
+            if self._cancel.is_set():
+                return
             t1 = time.perf_counter()
             paragraphs = layout.merge_paragraphs(lines)
-            pairs = translate.translate_paragraphs(paragraphs, self.target, self.base)
+            pairs = translate.translate_paragraphs(
+                paragraphs, self.target, self.base, cancel=self._cancel
+            )
+            if self._cancel.is_set():
+                return
             t2 = time.perf_counter()
             self.done.emit(
                 {
@@ -92,30 +88,43 @@ class Pipeline(QThread):
                     "tr_ms": (t2 - t1) * 1000,
                 }
             )
+        except Cancelled:
+            return
         except Exception as e:  # noqa: BLE001
             self.failed.emit(f"{e}\n\n{traceback.format_exc(limit=3)}")
 
 
 class TextTranslate(QThread):
-    done = Signal(str, str, str)
+    done = Signal(str, bool)
     failed = Signal(str)
 
-    def __init__(self, text, target, base):
+    def __init__(self, text, target, base, cancel=None):
         super().__init__()
         self.text = text
         self.target = target
         self.base = base
+        self._cancel = cancel or threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel.set()
 
     def run(self) -> None:  # noqa: D401
         try:
-            paragraphs = [p for p in self.text.splitlines() if p.strip()]
-            pairs = translate.translate_paragraphs(paragraphs, self.target, self.base)
-            dst = "\n".join(p["dst"] for p in pairs)
-            pair = (
-                f"{langs.label(pairs[0]['src_lang'])} → {langs.label(pairs[0]['tgt_lang'])}"
-                if pairs else ""
+            # 空行分段；段内单个换行多为排版硬换行，合并成一整段再翻
+            paragraphs = []
+            for block in re.split(r"\n\s*\n", self.text):
+                block = re.sub(r"[ \t]*\n[ \t]*", " ", block).strip()
+                if block:
+                    paragraphs.append(block)
+            pairs = translate.translate_paragraphs(
+                paragraphs, self.target, self.base, cancel=self._cancel
             )
-            self.done.emit(self.text, dst, pair)
+            if self._cancel.is_set():
+                return
+            truncated = any(bool(p.get("truncated")) for p in pairs)
+            self.done.emit("\n\n".join(p["dst"] for p in pairs), truncated)
+        except Cancelled:
+            return
         except Exception as e:  # noqa: BLE001
             self.failed.emit(str(e))
 
@@ -123,167 +132,85 @@ class TextTranslate(QThread):
 class Startup(QThread):
     done = Signal(bool, str)
 
-    def __init__(self, handle):
+    def __init__(self, handle, base: str, port: int, cancel=None):
         super().__init__()
         self.handle = handle
+        self.base = base
+        self.port = port
+        self.cancel = cancel or threading.Event()
 
     def run(self) -> None:  # noqa: D401
         try:
-            ok, msg = server.ensure(BASE_URL, PORT, handle=self.handle)
+            ok, msg = server.ensure(
+                self.base, self.port, handle=self.handle, cancel=self.cancel
+            )
         except Exception as e:  # noqa: BLE001
             ok, msg = False, str(e)
         self.done.emit(ok, msg)
 
 
-# ---------------------------------------------------------------- 页面
-class CapturePage(QWidget):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setObjectName("capturePage")
-        v = QVBoxLayout(self)
-        v.setContentsMargins(26, 18, 26, 16)
-        v.setSpacing(12)
-
-        row = QHBoxLayout()
-        row.setSpacing(10)
-        row.addWidget(BodyLabel("目标语言"))
-        self.combo = ComboBox()
-        self.combo.setMinimumWidth(150)
-        row.addWidget(self.combo)
-        row.addStretch(1)
-        v.addLayout(row)
-
-        row2 = QHBoxLayout()
-        row2.setSpacing(10)
-        self.btn_capture = PrimaryPushButton(FIF.CAMERA, "框选翻译    Alt+Q")
-        self.btn_capture.setMinimumHeight(40)
-        row2.addWidget(self.btn_capture, 2)
-        self.btn_live = PushButton(FIF.SYNC, "实时翻译    Alt+R")
-        self.btn_live.setMinimumHeight(40)
-        row2.addWidget(self.btn_live, 2)
-        self.pill = QLabel("● 启动中")
-        self.pill.setStyleSheet(PILL_STYLE["wait"])
-        row2.addWidget(self.pill, 0, Qt.AlignVCenter)
-        v.addLayout(row2)
-
-        self.hint = CaptionLabel(
-            "框选翻译：结果直接显示在下方 · 实时翻译：框选后弹出独立浮窗，内容变化自动翻译"
-            "（Alt+P 暂停/继续，Alt+W 退出；实时中按 Alt+Q 会先暂停、翻译完自动继续）"
-        )
-        v.addWidget(self.hint)
-
-        self.split = QSplitter(Qt.Horizontal)
-        self.listw = ListWidget()
-        self.listw.setMinimumWidth(260)
-        self.detail = TextBrowser()
-        self.split.addWidget(self.listw)
-        self.split.addWidget(self.detail)
-        self.split.setStretchFactor(0, 0)
-        self.split.setStretchFactor(1, 1)
-        self.split.setSizes([290, 660])
-        v.addWidget(self.split, 1)
-
-        row3 = QHBoxLayout()
-        self.footer = CaptionLabel("等待框选…")
-        row3.addWidget(self.footer, 1)
-        self.btn_copy = PushButton(FIF.COPY, "复制译文")
-        row3.addWidget(self.btn_copy)
-        v.addLayout(row3)
-
-
-class TextPage(QWidget):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setObjectName("textPage")
-        v = QVBoxLayout(self)
-        v.setContentsMargins(26, 18, 26, 16)
-        v.setSpacing(10)
-
-        row = QHBoxLayout()
-        row.addWidget(BodyLabel("目标语言"))
-        self.combo = ComboBox()
-        self.combo.setMinimumWidth(150)
-        row.addWidget(self.combo)
-        row.addStretch(1)
-        v.addLayout(row)
-
-        v.addWidget(CaptionLabel("输入 / 粘贴文本（Ctrl+Enter 翻译）"))
-        self.txt_in = PlainTextEdit()
-        self.txt_in.setPlaceholderText("把要翻译的文字粘到这里…")
-        self.txt_in.setMinimumHeight(130)
-        v.addWidget(self.txt_in, 1)
-
-        row2 = QHBoxLayout()
-        self.btn_translate = PrimaryPushButton(FIF.LANGUAGE, "翻译    Ctrl+Enter")
-        row2.addWidget(self.btn_translate)
-        self.btn_clear = PushButton(FIF.BROOM, "清空")
-        row2.addWidget(self.btn_clear)
-        row2.addStretch(1)
-        self.btn_copy = PushButton(FIF.COPY, "复制译文")
-        row2.addWidget(self.btn_copy)
-        v.addLayout(row2)
-
-        v.addWidget(CaptionLabel("译文"))
-        self.txt_out = PlainTextEdit()
-        self.txt_out.setReadOnly(True)
-        self.txt_out.setMinimumHeight(130)
-        v.addWidget(self.txt_out, 1)
-
-        self.footer = CaptionLabel("Ctrl+Enter 翻译")
-        v.addWidget(self.footer)
-
-
 # ---------------------------------------------------------------- 主窗口
 class MainWindow(FluentWindow):
-    hotkey_capture = Signal()
-    hotkey_live = Signal()
-    hotkey_stop_live = Signal()
-    hotkey_pause = Signal()
-
-    def __init__(self, cfg: settings_mod.Settings):
+    def __init__(self, cfg: settings_mod.Settings, base: str = "", port: int = DEFAULT_PORT,
+                 port_note: str = ""):
         setTheme(Theme.DARK)
         setThemeColor("#2f6fdb")
         super().__init__()
+        self._closing = False
         self.cfg = cfg
+        self.base = base or f"http://127.0.0.1:{port}"
+        self.port = port
+        self._port_note = port_note or ""
         self.setWindowTitle(f"{paths.APP_NAME} {paths.APP_VERSION}")
         self.resize(1000, 700)
-        self.setMinimumSize(860, 600)
+        self.setMinimumSize(900, 620)
 
         self._shot = None
+        self._sel_rect: tuple[int, int, int, int] | None = None
         self._overlay: Overlay | None = None
+        self._selecting = False
         self._pipe: Pipeline | None = None
         self._text_job: TextTranslate | None = None
+        self._text_cancel: threading.Event | None = None
+        self._text_seq = 0
+        self._text_request_text = ""
+        self._text_request_target: str | None = None
         self._startup: Startup | None = None
+        self._startup_cancel: threading.Event | None = None
         self._live: live.LiveSession | None = None
+        self._paused_live_for_selection = False
         self._server = server.ServerHandle()
-        self._history: list[dict] = []
+        self._single_panel: ResultPanel | None = None
         self._dpr = 1.0
         self._ready = False
         self._syncing = False
-        self._mode = "single"      # "single" | "live"
-        self._paused_for_single = False   # 因单次框选而暂停了实时翻译
+        self._mode = ""
+
+        self.store = history_mod.HistoryStore(
+            Path(cfg.path).with_name("history.json"), int(cfg.get("history_max"))
+        )
+        # OCR 线程数要在预热/识别之前生效（默认 4，实测本机最优）
+        ocr.set_threads(int(cfg.get("ocr_threads") or 0))
 
         self.capture_page = CapturePage(self)
-        self.text_page = TextPage(self)
+        self.asr_page = AsrPage(cfg, self, translate_base=self.base, ensure_translate=self._ensure_translate_service)
+        self.history_page = HistoryPage(self.store, self)
+        self.settings_page = SettingsPage(cfg, self)
         self.addSubInterface(self.capture_page, FIF.CAMERA, "截图翻译")
-        self.addSubInterface(self.text_page, FIF.EDIT, "文本翻译")
-        nav = getattr(self, "navigationInterface", None)
-        if nav is not None:
-            for meth, arg in (("setExpandWidth", 180), ("setMinimumExpandWidth", 900)):
-                try:
-                    getattr(nav, meth)(arg)
-                except Exception:  # noqa: BLE001
-                    pass
+        self.addSubInterface(self.asr_page, FIF.MICROPHONE, "语音翻译")
+        self.addSubInterface(self.history_page, FIF.HISTORY, "历史")
+        self.addSubInterface(self.settings_page, FIF.SETTING, "设置")
+
+        self.hotkeys = hotkeys_mod.HotkeyManager(self)
+        self.hotkeys.attach(self)
+        self.hotkeys.triggered.connect(self._on_hotkey)
+        self.hotkeys.failed.connect(self._on_hotkeys_failed)
 
         self._fill_combos()
         self._bind_controls()
         self._restore_state()
 
-        self.hotkey_capture.connect(self.start_capture, Qt.QueuedConnection)
-        self.hotkey_live.connect(self.start_live_capture, Qt.QueuedConnection)
-        self.hotkey_stop_live.connect(self.stop_live, Qt.QueuedConnection)
-        self.hotkey_pause.connect(self.toggle_live_pause, Qt.QueuedConnection)
-        QTimer.singleShot(200, self._register_hotkeys)
+        QTimer.singleShot(120, self._apply_hotkeys)
         QTimer.singleShot(260, self._start_service)
         QTimer.singleShot(800, self._warmup_ocr)
 
@@ -294,33 +221,36 @@ class MainWindow(FluentWindow):
 
     # ---------- 初始化 ----------
     def _fill_combos(self) -> None:
-        for combo in (self.capture_page.combo, self.text_page.combo):
-            combo.addItem("自动判断", userData="auto")
-            for code, name in langs.LANGS:
-                combo.addItem(name, userData=code)
+        combo = self.capture_page.combo
+        combo.addItem("自动判断", userData="auto")
+        for code, name in langs.LANGS:
+            combo.addItem(name, userData=code)
 
     def _bind_controls(self) -> None:
-        cp, tp = self.capture_page, self.text_page
-        cp.combo.currentIndexChanged.connect(lambda _i: self._on_combo(cp.combo))
-        tp.combo.currentIndexChanged.connect(lambda _i: self._on_combo(tp.combo))
-        cp.btn_capture.clicked.connect(self.start_capture)
-        cp.btn_live.clicked.connect(self.start_live_capture)
-        cp.btn_copy.clicked.connect(self._copy_current)
-        cp.listw.currentRowChanged.connect(self._show_row)
-        tp.btn_translate.clicked.connect(self._translate_text)
-        tp.btn_clear.clicked.connect(self._clear_text)
-        tp.btn_copy.clicked.connect(self._copy_text_result)
-        from PySide6.QtGui import QKeySequence, QShortcut
+        cp = self.capture_page
+        cp.capture_requested.connect(self.start_capture)
+        cp.live_requested.connect(self.toggle_live)
+        cp.translate_requested.connect(self._translate_text)
+        cp.btn_clear.clicked.connect(self._clear_text)
+        cp.btn_copy.clicked.connect(self._copy_text_result)
+        cp.combo.currentIndexChanged.connect(lambda _i: self._on_combo())
+        QShortcut(QKeySequence("Ctrl+Return"), cp.txt_in, self._translate_text)
 
-        QShortcut(QKeySequence("Ctrl+Return"), self, self._translate_text)
+        self.settings_page.hotkeys_changed.connect(self._on_hotkeys_changed)
+        self.settings_page.recording_changed.connect(self._on_recording)
+        self.cfg.changed.connect(self._on_setting)
 
     def _restore_state(self) -> None:
         cfg = self.cfg
         self._syncing = True
+        combo = self.capture_page.combo
         target = cfg.get("target")
-        for combo in (self.capture_page.combo, self.text_page.combo):
-            idx = self._index_of(combo, target)
-            combo.setCurrentIndex(idx)
+        idx = 0
+        for i in range(combo.count()):
+            if combo.itemData(i) == target:
+                idx = i
+                break
+        combo.setCurrentIndex(idx)
         self._syncing = False
 
         geo = cfg.get("window")
@@ -330,77 +260,160 @@ class MainWindow(FluentWindow):
                 screen = QGuiApplication.primaryScreen().availableGeometry()
                 if (x + 200 > screen.left() and x < screen.right()
                         and y + 100 > screen.top() and y < screen.bottom()):
-                    self.setGeometry(x, y, max(860, w), max(600, h))
+                    self.setGeometry(x, y, max(900, w), max(620, h))
             except Exception:  # noqa: BLE001
                 pass
-        if cfg.get("page") == 1:
-            self.switchTo(self.text_page)
+        # 页面切换必须等窗口显示后再做，构造期 switchTo 会被 FluentWindow 的
+        # 初始布局覆盖掉
+        self._initial_page = int(cfg.get("page") or 0)
 
-    @staticmethod
-    def _index_of(combo: ComboBox, code: str) -> int:
-        for i in range(combo.count()):
-            if combo.itemData(i) == code:
-                return i
-        return 0
+    def _page_target(self, page: int):
+        """页签索引 → 页面对象（0 是截图页，默认不切）。"""
+        return {1: self.asr_page, 2: self.history_page, 3: self.settings_page}.get(page)
+
+    def restore_page(self) -> None:
+        page = getattr(self, "_initial_page", 0)
+        target = self._page_target(page)
+        if target is None:
+            return
+        try:
+            # 直接切 stackedWidget，绕开 FluentWindow 的滑入动画（窗口刚显示时不可靠）
+            self.stackedWidget.setCurrentWidget(target)
+        except Exception:  # noqa: BLE001
+            try:
+                self.switchTo(target)
+            except Exception:  # noqa: BLE001
+                pass
 
     # ---------- 设置联动 ----------
-    def _on_combo(self, combo: ComboBox) -> None:
+    def _on_combo(self) -> None:
         if self._syncing:
             return
-        code = combo.itemData(combo.currentIndex()) or "auto"
-        self._syncing = True
-        for c in (self.capture_page.combo, self.text_page.combo):
-            if c is not combo:
-                c.setCurrentIndex(self._index_of(c, code))
-        self._syncing = False
+        code = self.capture_page.combo.currentData() or "auto"
         self.cfg.set("target", code)
 
-    def _on_mask_opacity(self, value: int) -> None:
-        """浮窗里调透明度 -> 记到设置里，下次实时翻译沿用。"""
-        self.cfg.set("opacity", int(value))
+    def _sync_capture_target(self) -> None:
+        combo = self.capture_page.combo
+        target = self.cfg.get("target")
+        self._syncing = True
+        try:
+            for i in range(combo.count()):
+                if combo.itemData(i) == target:
+                    combo.setCurrentIndex(i)
+                    return
+            combo.setCurrentIndex(0)
+        finally:
+            self._syncing = False
 
-    def _on_live_font(self, value: int) -> None:
-        self.cfg.set("font_size", int(value))
-
-    def _on_live_size(self, w: int, h: int) -> None:
-        self.cfg.set("live_size", [int(w), int(h)])
-
-    def _current_target(self) -> str | None:
-        code = self.cfg.get("target")
-        return None if code == "auto" else code
+    def _on_setting(self, key: str, value) -> None:
+        if key == "target":
+            self._sync_capture_target()
+        elif key in ("asr_language", "speech_target"):
+            self.asr_page.reload_languages()
+        elif key == "font_size":
+            if self._live is not None:
+                self._live.set_font_size(int(value))
+            if self._single_panel is not None:
+                self._single_panel.set_font_size(int(value))
+            self.asr_page.set_font_size(int(value))
+        elif key == "opacity":
+            if self._live is not None:
+                self._live.set_opacity(int(value))
+            self.asr_page.set_opacity(int(value))
+            if self._single_panel is not None:
+                self._single_panel.set_opacity(int(value))
+        elif key == "autoclose_sec":
+            if self._single_panel is not None:
+                self._single_panel.set_autoclose(int(value))
+        elif key == "history_max":
+            self.store.set_limit(int(value))
+        elif key == "ocr_threads":
+            ocr.set_threads(int(value))
+        elif key == "live_interval_ms":
+            if self._live is not None:
+                self._live.set_interval(int(value))
 
     # ---------- 启动任务 ----------
-    def _register_hotkeys(self) -> None:
-        try:
-            import keyboard
+    def _apply_hotkeys(self) -> None:
+        # 失败会通过 failed 信号回来，这里不重复处理
+        if self._closing:
+            return
+        self.hotkeys.apply(self.cfg.hotkeys())
 
-            keyboard.add_hotkey("alt+q", lambda: self.hotkey_capture.emit())
-            keyboard.add_hotkey("alt+r", lambda: self.hotkey_live.emit())
-            keyboard.add_hotkey("alt+p", lambda: self.hotkey_pause.emit())
-            keyboard.add_hotkey("alt+w", lambda: self.hotkey_stop_live.emit())
-        except Exception:  # noqa: BLE001
-            pass
+    def _ensure_translate_service(self, cancel=None) -> tuple[bool, str]:
+        """语音翻译开始前确保翻译模型也已加载（重新拉起 → 同时加载两个模型）。"""
+        try:
+            return server.ensure(
+                self.base, self.port, handle=self._server, cancel=cancel
+            )
+        except Exception as e:  # noqa: BLE001
+            return False, str(e)
+
+    def _on_recording(self, recording: bool) -> None:
+        # 录制组合键时先注销全局热键，否则按下的组合会被当成操作触发
+        if recording:
+            self.hotkeys.stop()
+        else:
+            QTimer.singleShot(120, self._apply_hotkeys)
+
+    def _on_hotkeys_changed(self, mapping: dict) -> None:
+        problems = self.hotkeys.apply(mapping)
+        if not problems:
+            self._toast("快捷键已更新")
+
+    def _on_hotkeys_failed(self, problems) -> None:
+        if not problems:
+            return
+        labels = {"capture": "框选翻译", "live": "实时翻译",
+                  "pause": "暂停", "stop": "退出实时"}
+        if isinstance(problems, dict):
+            pairs = list(problems.items())
+        else:
+            pairs = [(str(a), "") for a in problems]
+        detail = "、".join(
+            f"{labels.get(a, a)}（{reason}）" if reason else labels.get(a, a)
+            for a, reason in pairs
+        )
+        self._toast("快捷键不可用", detail, error=True)
+
+    def _on_hotkey(self, action: str) -> None:
+        # 框选遮罩打开或正在准备抓屏时，热键不应再叠加新的选择/会话
+        if self._closing or self._selecting or self._overlay is not None:
+            return
+        if action == "capture":
+            self.start_capture()
+        elif action == "live":
+            self.toggle_live()
+        elif action == "pause":
+            self.toggle_live_pause()
+        elif action == "stop":
+            self.stop_live()
 
     def _start_service(self) -> None:
-        self._startup = Startup(self._server)
+        if self._closing:
+            return
+        self._startup_cancel = threading.Event()
+        self._startup = Startup(
+            self._server, self.base, self.port, cancel=self._startup_cancel
+        )
         self._startup.done.connect(self._on_service)
         self._startup.start()
 
     def _on_service(self, ok: bool, msg: str) -> None:
+        if self._closing:
+            return
         self._ready = ok
-        pill = self.capture_page.pill
         if ok:
-            pill.setText("● 服务就绪")
-            pill.setStyleSheet(PILL_STYLE["ok"])
-            self.capture_page.footer.setText(f"本地推理已就绪 · {msg}")
+            self.capture_page.set_service("ok", "● 服务就绪")
+        elif msg == "已取消":
+            return
         else:
-            pill.setText("● 服务异常")
-            pill.setStyleSheet(PILL_STYLE["err"])
-            self.capture_page.footer.setText(f"推理服务不可用：{msg}")
+            self.capture_page.set_service("err", "● 服务异常")
             self._toast("推理服务不可用", msg, error=True)
 
     def _warmup_ocr(self) -> None:
-        import threading
+        if self._closing:
+            return
 
         def run():
             try:
@@ -419,225 +432,297 @@ class MainWindow(FluentWindow):
         except Exception:  # noqa: BLE001
             pass
 
+    def _warn(self, title: str, content: str = "") -> None:
+        try:
+            InfoBar.warning(
+                title=title, content=content, parent=self,
+                position=InfoBarPosition.TOP_RIGHT, duration=4200,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
     # ---------- 截图 / 实时 ----------
     def start_capture(self) -> None:
         self._begin_selection("single")
 
-    def start_live_capture(self) -> None:
+    def toggle_live(self) -> None:
+        if self._closing or self._selecting or self._overlay is not None:
+            return
+        if self._live is not None:
+            self.stop_live()
+            return
         self._begin_selection("live")
 
     def _begin_selection(self, mode: str) -> None:
+        if self._closing or self._selecting or self._overlay is not None:
+            return
         if self._pipe is not None and self._pipe.isRunning():
             return
-
-        if mode == "live":
-            if self._live is not None:      # Alt+R 在实时中 = 关闭实时
-                self.stop_live()
-                return
-        elif self._live is not None:
-            # 单次框选：暂停实时，做完自动继续
-            self._paused_for_single = True
-            self._live.pause("正在框选翻译…")
-
         self._mode = mode
-        self.capture_page.footer.setText(
-            "框选要实时翻译的区域…" if mode == "live" else "框选要翻译的区域…"
-        )
+        self._selecting = True
+        self._close_single_panel()
+        self._paused_live_for_selection = False
+        if mode == "single" and self._live is not None and not self._live.is_paused():
+            self._live.pause("单次框选")
+            self._paused_live_for_selection = True
+
         self.hide()
         QTimer.singleShot(180, self._do_capture)
 
     def _do_capture(self) -> None:
+        if self._closing or not self._selecting:
+            return
         try:
             self._shot = capture.grab_primary()
         except Exception as e:  # noqa: BLE001
+            self._selecting = False
             self.show()
-            self.capture_page.footer.setText(f"抓屏失败：{e}")
+            self._toast("抓屏失败", str(e), error=True)
+            self._resume_live()
             return
-        dpr = QGuiApplication.primaryScreen().devicePixelRatio()
-        self._dpr = dpr or 1.0
-        self._overlay = Overlay(self._shot, self._dpr)
-        self._overlay.selected.connect(self._on_selected)
-        self._overlay.canceled.connect(self._on_canceled)
-        self._overlay.show()
+        try:
+            dpr = QGuiApplication.primaryScreen().devicePixelRatio()
+            self._dpr = dpr or 1.0
+            overlay = Overlay(self._shot, self._dpr)
+        except Exception as e:  # noqa: BLE001
+            self._selecting = False
+            self.show()
+            self._toast("打开框选失败", str(e), error=True)
+            self._resume_live()
+            return
+        self._overlay = overlay
+        overlay.selected.connect(self._on_selected)
+        overlay.canceled.connect(self._on_canceled)
+        self._selecting = False
+        overlay.show()
 
     def _on_canceled(self) -> None:
         self._overlay = None
-        self.show()
-        self.capture_page.footer.setText("已取消框选")
-        self._maybe_resume_live()
+        self._selecting = False
+        if not self._closing:
+            self.show()
+        self._resume_live()
 
     def _on_selected(self, box) -> None:
         self._overlay = None
-        if self._mode == "live":
-            self._start_live(box)
+        self._selecting = False
+        self._sel_rect = tuple(int(v) for v in box)
+        if self._closing:
             return
-        img = capture.crop(self._shot, box)
+        if self._mode == "live":
+            self._start_live(self._sel_rect)
+            return
+
+        img = capture.crop(self._shot, self._sel_rect)
         self.show()
         self.raise_()
-        self.capture_page.footer.setText(f"识别中… 区域 {box[2]}×{box[3]}")
-        self.capture_page.btn_capture.setEnabled(False)
-        self._pipe = Pipeline(img, self._current_target(), BASE_URL)
+        cp = self.capture_page
+        cp.btn_capture.setEnabled(False)
+        self._pipe = Pipeline(
+            img, self._current_target(), self.base, cancel=threading.Event()
+        )
         self._pipe.done.connect(self._on_done)
         self._pipe.failed.connect(self._on_failed)
         self._pipe.start()
 
     def _start_live(self, box) -> None:
         self.hide()
-        opacity = int(self.cfg.get("opacity") or 60)
-        font_size = int(self.cfg.get("font_size") or 17)
-        size = self.cfg.get("live_size")
-        panel_size = tuple(size) if isinstance(size, list) and len(size) == 2 else None
-        self._live = live.LiveSession(
-            box, self._dpr, self._current_target(), BASE_URL, opacity, font_size, panel_size
+        session = live.LiveSession(
+            box,
+            self._dpr,
+            self._current_target(),
+            self.base,
+            int(self.cfg.get("opacity") or 60),
+            int(self.cfg.get("font_size") or 17),
+            tuple(self.cfg.get("live_size") or ()) or None,
+            interval_ms=int(self.cfg.get("live_interval_ms") or 500),
         )
-        self._live.status.connect(lambda m: self.capture_page.footer.setText(m))
-        self._live.finished.connect(self._on_live_finished)
-        # 浮窗里的透明度/字号改动写回设置
-        self._live.opacity_changed.connect(self._on_mask_opacity)
-        self._live.font_changed.connect(self._on_live_font)
-        self._live.size_changed.connect(self._on_live_size)
-        self._live.start()
+        self._live = session
+        session.finished.connect(
+            lambda s=session: self._on_live_finished(s)
+        )
+        session.size_changed.connect(
+            lambda w, h: self.cfg.set("live_size", [int(w), int(h)])
+        )
+        session.start()
+        self.capture_page.btn_live.setText("停止实时")
 
     def toggle_live_pause(self) -> None:
-        """Alt+P：暂停 / 继续实时翻译。"""
         if self._live is None:
-            self.capture_page.footer.setText("当前没有进行中的实时翻译")
             return
-        paused = self._live.toggle_pause()
-        self.capture_page.footer.setText(
-            "实时翻译已暂停（Alt+P 继续）" if paused else "实时翻译已继续"
-        )
+        self._live.toggle_pause()
 
-    def _maybe_resume_live(self) -> None:
-        if self._paused_for_single and self._live is not None:
-            self._paused_for_single = False
+    def _resume_live(self) -> None:
+        paused_by_us = self._paused_live_for_selection
+        self._paused_live_for_selection = False
+        if self._closing or not paused_by_us:
+            return
+        if self._live is not None and self._live.is_paused():
             self._live.resume()
 
     def stop_live(self) -> None:
         if self._live is None:
-            self.capture_page.footer.setText("当前没有进行中的实时监听")
             return
-        self._paused_for_single = False
         session, self._live = self._live, None
         session.stop()
 
-    def _on_live_finished(self) -> None:
-        self.show()
-        self.raise_()
-        self.capture_page.footer.setText("实时监听已结束")
+    def _on_live_finished(self, session=None) -> None:
+        if session is not None and self._live is session:
+            self._live = None
+            self._paused_live_for_selection = False
+        if self._closing:
+            return
+        self.capture_page.btn_live.setText("实时翻译")
+        if not self._selecting and self._overlay is None:
+            self.show()
+            self.raise_()
 
     # ---------- 单次结果 ----------
     def _on_done(self, r: dict) -> None:
-        cp = self.capture_page
-        cp.btn_capture.setEnabled(True)
-        total = r["ocr_ms"] + r["tr_ms"]
-        src_name = langs.label(r["src_lang"])
-        cp.footer.setText(
-            f"识别为{src_name} · OCR {r['ocr_ms']:.0f} ms · 翻译 {r['tr_ms']:.0f} ms · 合计 {total:.0f} ms"
-        )
-        item = {
-            "time": time.strftime("%H:%M:%S"),
-            "pairs": r["pairs"],
-            "ocr_ms": r["ocr_ms"],
-            "tr_ms": r["tr_ms"],
-            "lines": r["lines"],
-            "src_lang": r["src_lang"],
-        }
-        self._history.insert(0, item)
-        tgt_name = langs.label(r["pairs"][0]["tgt_lang"]) if r["pairs"] else "—"
-        from PySide6.QtWidgets import QListWidgetItem
+        if self._closing:
+            return
+        self.capture_page.btn_capture.setEnabled(True)
+        pairs = r.get("pairs") or []
+        if not pairs:
+            self._toast("没有识别到文字")
+            self._resume_live()
+            return
 
-        cp.listw.insertItem(
-            0, QListWidgetItem(f"{item['time']}   {src_name} → {tgt_name} · {total:.0f} ms")
+        self._show_single_panel(r)
+        self.store.add(
+            history_mod.make_record(
+                pairs, r.get("src_lang", ""), r.get("ocr_ms", 0.0),
+                r.get("tr_ms", 0.0), r.get("lines", 0),
+            )
         )
-        cp.listw.setCurrentRow(0)
-        self._maybe_resume_live()
+        self._resume_live()
+
+    def _show_single_panel(self, r: dict) -> None:
+        pairs = r.get("pairs") or []
+        pair = ""
+        if pairs:
+            pair = f"{langs.label(pairs[0].get('src_lang', ''))} → {langs.label(pairs[0].get('tgt_lang', ''))}"
+        src = "\n\n".join(p.get("src", "") for p in pairs)
+        dst = "\n\n".join(p.get("dst", "") for p in pairs)
+
+        if self._single_panel is not None:
+            panel, self._single_panel = self._single_panel, None
+            panel.blockSignals(True)
+            panel.close()
+
+        panel = ResultPanel(
+            mode="single",
+            opacity=int(self.cfg.get("opacity") or 60),
+            font_size=int(self.cfg.get("font_size") or 17),
+            autoclose_sec=int(self.cfg.get("autoclose_sec") or 0),
+        )
+        panel.set_pair(pair)
+        panel.set_source(src)
+        panel.set_text(dst)
+        if self._sel_rect:
+            panel.move_near(self._sel_rect, self._dpr)
+        panel.closed.connect(lambda: self._forget_single_panel(panel))
+        panel.show()
+        self._single_panel = panel
+
+    def _forget_single_panel(self, panel) -> None:
+        if self._single_panel is panel:
+            self._single_panel = None
+
+    def _close_single_panel(self) -> None:
+        if self._single_panel is not None:
+            panel, self._single_panel = self._single_panel, None
+            panel.blockSignals(True)
+            panel.close()
 
     def _on_failed(self, msg: str) -> None:
+        if self._closing:
+            return
         self.capture_page.btn_capture.setEnabled(True)
         first = msg.splitlines()[0] if msg else "未知错误"
-        self.capture_page.footer.setText(f"失败：{first}")
-        self.capture_page.detail.setHtml(
-            "<p style='color:#ff99a4'><b>出错了</b></p>"
-            f"<pre style='color:#b9bec7;white-space:pre-wrap'>{msg}</pre>"
-        )
         self._toast("翻译失败", first, error=True)
-        self._maybe_resume_live()
-
-    def _show_row(self, row: int) -> None:
-        if not (0 <= row < len(self._history)):
-            return
-        it = self._history[row]
-        parts = []
-        for i, p in enumerate(it["pairs"], 1):
-            parts.append(
-                f"<p style='color:#8a8f98;margin:0 0 2px 0'>"
-                f"{i}. 原文 · {langs.label(p['src_lang'])}</p>"
-                f"<p style='color:#d0d4da;margin:0 0 8px 0'>{_esc(p['src'])}</p>"
-                f"<p style='color:#8a8f98;margin:0 0 2px 0'>译文 · {langs.label(p['tgt_lang'])}</p>"
-                f"<p style='color:#f0f3f7;margin:0 0 14px 0'>{_esc(p['dst'])}</p>"
-            )
-        head = (
-            f"<p style='color:#8a8f98;font-size:12px'>{it['time']} · "
-            f"{it['lines']} 行 → {len(it['pairs'])} 段 · OCR {it['ocr_ms']:.0f} ms · "
-            f"翻译 {it['tr_ms']:.0f} ms</p>"
-        )
-        self.capture_page.detail.setHtml(head + "".join(parts))
-
-    def _copy_current(self) -> None:
-        row = self.capture_page.listw.currentRow()
-        if not (0 <= row < len(self._history)):
-            self.capture_page.footer.setText("还没有可复制的译文")
-            return
-        QApplication.clipboard().setText(
-            "\n\n".join(p["dst"] for p in self._history[row]["pairs"])
-        )
-        self.capture_page.footer.setText("已复制到剪贴板")
-        self._toast("已复制", "译文已复制到剪贴板")
+        self._resume_live()
 
     # ---------- 文本翻译 ----------
     def _translate_text(self) -> None:
-        tp = self.text_page
-        text = tp.txt_in.toPlainText().strip()
-        if not text:
-            tp.footer.setText("请输入要翻译的文本")
-            return
+        cp = self.capture_page
+        text = cp.txt_in.toPlainText().strip()
         if self._text_job is not None and self._text_job.isRunning():
+            # 翻译中再点一次 = 取消；按钮此时显示「取消」
+            if self._text_cancel is not None:
+                self._text_cancel.set()
             return
-        tp.btn_translate.setEnabled(False)
-        tp.txt_out.setPlainText("翻译中…")
-        self._text_job = TextTranslate(text, self._current_target(), BASE_URL)
-        self._text_job.done.connect(self._on_text_done)
-        self._text_job.failed.connect(self._on_text_failed)
+        if not text:
+            return
+        self._text_seq += 1
+        seq = self._text_seq
+        self._text_request_text = text
+        self._text_request_target = self._current_target()
+        self._text_cancel = threading.Event()
+        cp.set_translating(True)
+        self._text_job = TextTranslate(
+            text, self._text_request_target, self.base, cancel=self._text_cancel
+        )
+        self._text_job.done.connect(
+            lambda dst, truncated, s=seq: self._on_text_done(s, dst, truncated)
+        )
+        self._text_job.failed.connect(
+            lambda msg, s=seq: self._on_text_failed(s, msg)
+        )
+        self._text_job.finished.connect(
+            lambda s=seq: self._on_text_thread_finished(s)
+        )
         self._text_job.start()
 
-    def _on_text_done(self, src: str, dst: str, pair: str) -> None:
-        tp = self.text_page
-        tp.btn_translate.setEnabled(True)
-        tp.txt_out.setPlainText(dst)
-        tp.footer.setText(f"文本翻译完成 · {pair}")
+    def _on_text_done(self, seq: int, dst: str, truncated: bool) -> None:
+        if self._closing or seq != self._text_seq:
+            return
+        cp = self.capture_page
+        current_text = cp.txt_in.toPlainText().strip()
+        if (current_text != self._text_request_text
+                or self._current_target() != self._text_request_target):
+            self._toast("原文或目标语言已变化", "本次译文已忽略，请重新翻译", error=True)
+            return
+        cp.txt_out.setPlainText(dst)
+        if truncated:
+            self._warn(
+                "译文可能被截断",
+                "长文本已自动分段，仍有部分译文达到生成上限；建议再缩短段落或分批翻译。",
+            )
 
-    def _on_text_failed(self, msg: str) -> None:
-        tp = self.text_page
-        tp.btn_translate.setEnabled(True)
-        tp.txt_out.setPlainText(f"翻译失败：{msg}")
-        tp.footer.setText("文本翻译失败")
+    def _on_text_failed(self, seq: int, msg: str) -> None:
+        if self._closing or seq != self._text_seq:
+            return
         self._toast("翻译失败", msg.splitlines()[0] if msg else "", error=True)
 
+    def _on_text_thread_finished(self, seq: int) -> None:
+        if self._closing or seq != self._text_seq:
+            return
+        self.capture_page.set_translating(False)
+
     def _clear_text(self) -> None:
-        self.text_page.txt_in.clear()
-        self.text_page.txt_out.clear()
-        self.text_page.footer.setText("已清空")
+        cp = self.capture_page
+        if self._text_job is not None and self._text_job.isRunning():
+            if self._text_cancel is not None:
+                self._text_cancel.set()
+        cp.txt_in.clear()
+        cp.txt_out.clear()
 
     def _copy_text_result(self) -> None:
-        text = self.text_page.txt_out.toPlainText().strip()
+        text = self.capture_page.txt_out.toPlainText().strip()
         if not text:
             return
-        QApplication.clipboard().setText(text)
-        self.text_page.footer.setText("已复制到剪贴板")
-        self._toast("已复制", "译文已复制到剪贴板")
+        from PySide6.QtWidgets import QApplication
 
-    # ---------- 状态持久化 ----------
+        QApplication.clipboard().setText(text)
+        self._toast("已复制")
+
+
+    # ---------- 持久化 ----------
+    def _current_target(self) -> str | None:
+        code = self.cfg.get("target")
+        return None if code == "auto" else code
+
     def _save_geometry(self) -> None:
         g = self.geometry()
         self.cfg.set("window", [g.x(), g.y(), g.width(), g.height()], save=True)
@@ -657,46 +742,176 @@ class MainWindow(FluentWindow):
     def _save_page(self) -> None:
         try:
             current = self.stackedWidget.currentWidget()
-            self.cfg.set("page", 1 if current is self.text_page else 0)
+            if current is self.asr_page:
+                page = 1
+            elif current is self.history_page:
+                page = 2
+            elif current is self.settings_page:
+                page = 3
+            else:
+                page = 0
+            self.cfg.set("page", page)
+        except Exception:  # noqa: BLE001
+            pass
+
+    @staticmethod
+    def _join_thread(thread, timeout_ms: int = 5000) -> None:
+        """先请求取消再等待；只有等待超时这种异常路径才使用 terminate 兜底。"""
+        if thread is None:
+            return
+        try:
+            cancel = getattr(thread, "cancel", None)
+            if callable(cancel):
+                cancel()
+            if thread.isRunning() and not thread.wait(timeout_ms):
+                thread.terminate()
+                thread.wait(1000)
         except Exception:  # noqa: BLE001
             pass
 
     def closeEvent(self, ev) -> None:  # noqa: N802
-        try:
-            import keyboard
-
-            keyboard.unhook_all()
-        except Exception:  # noqa: BLE001
-            pass
+        self._closing = True
+        self.hotkeys.stop()
+        self._selecting = False
+        if self._overlay is not None:
+            overlay, self._overlay = self._overlay, None
+            overlay.blockSignals(True)
+            overlay.close()
+        self._close_single_panel()
+        if self._startup_cancel is not None:
+            self._startup_cancel.set()
+        self._join_thread(self._pipe)
+        self._join_thread(self._text_job)
         if self._live is not None:
-            self._live.stop()
-            self._live = None
+            session, self._live = self._live, None
+            session.stop()
+        self.asr_page.shutdown()
+        # 等翻译服务的启动线程退出，避免退出时 QThread 仍在运行
+        if self._startup is not None and self._startup.isRunning():
+            if not self._startup.wait(5000):
+                self._startup.terminate()
+                self._startup.wait(1000)
+        # 启动线程可能恰在 stop 之后拉起进程，所以等待结束后再停一次
         self._server.stop()
+        live.wait_for_workers(2.0)
         self._save_geometry()
         self._save_page()
         self.cfg.save()
         super().closeEvent(ev)
 
 
-def _esc(text: str) -> str:
-    return (
-        text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\n", "<br>")
-    )
+# ---------------------------------------------------------------- 单实例 / 入口
+def _find_app_window(hwnd_out: list) -> None:
+    """枚举顶层窗口，找出标题以 APP_NAME 开头的那个（版本号变了也能认出来）。"""
+    import ctypes
+    from ctypes import wintypes
+
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    u32.EnumWindows.argtypes = [
+        ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM), wintypes.LPARAM
+    ]
+    u32.EnumWindows.restype = wintypes.BOOL
+    u32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    u32.GetWindowTextLengthW.restype = ctypes.c_int
+    u32.GetWindowTextW.argtypes = [wintypes.HWND, ctypes.c_wchar_p, ctypes.c_int]
+    u32.GetWindowTextW.restype = ctypes.c_int
+    u32.IsWindowVisible.argtypes = [wintypes.HWND]
+    u32.IsWindowVisible.restype = wintypes.BOOL
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def _cb(hwnd, _lparam):
+        n = u32.GetWindowTextLengthW(hwnd)
+        if n <= 0:
+            return True
+        buf = ctypes.create_unicode_buffer(n + 1)
+        u32.GetWindowTextW(hwnd, buf, n + 1)
+        if buf.value.startswith(paths.APP_NAME):
+            hwnd_out.append((hwnd, bool(u32.IsWindowVisible(hwnd))))
+            return False
+        return True
+
+    u32.EnumWindows(_cb, 0)
+
+
+def _focus_running_window(timeout: float = 3.0) -> None:
+    """把已经在跑的那个窗口叫到前面；实在找不到就告诉用户一声。"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        u32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        u32.ShowWindow.restype = wintypes.BOOL
+        u32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        u32.SetForegroundWindow.restype = wintypes.BOOL
+        u32.MessageBoxW.argtypes = [wintypes.HWND, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint]
+        u32.MessageBoxW.restype = ctypes.c_int
+
+        end = time.time() + timeout
+        while time.time() < end:
+            found: list = []
+            _find_app_window(found)
+            if found:
+                hwnd, visible = found[0]
+                if visible:
+                    u32.ShowWindow(hwnd, 9)          # SW_RESTORE
+                    u32.SetForegroundWindow(hwnd)
+                return
+            time.sleep(0.1)
+        u32.MessageBoxW(
+            None,
+            "程序已经在运行，但没找到它的窗口（可能正在框选或已最小化到后台）。",
+            paths.APP_NAME,
+            0x40,
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _acquire_single_instance() -> bool:
+    """抢占单实例互斥体。已有实例在跑则唤起它并返回 False。"""
+    global _MUTEX
+    if sys.platform != "win32":
+        return True
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, ctypes.c_wchar_p]
+        k32.CreateMutexW.restype = ctypes.c_void_p
+
+        handle = k32.CreateMutexW(None, False, "LocalTranslator_SingleInstance")
+        if not handle:
+            return True
+        if ctypes.get_last_error() != 183:   # ERROR_ALREADY_EXISTS
+            _MUTEX = handle
+            return True
+    except Exception:  # noqa: BLE001
+        return True
+
+    _focus_running_window()
+    return False
 
 
 def run_gui() -> int:
-    import sys
-
     from PySide6.QtWidgets import QApplication as _QApp
+
+    if not _acquire_single_instance():
+        return 0
 
     app = _QApp(sys.argv)
     app.setApplicationName("LocalTranslator")
     cfg = settings_mod.Settings()
-    win = MainWindow(cfg)
-    # 记住页面切换
+
+    port, port_note = server.resolve_port(DEFAULT_PORT)
+    base = f"http://127.0.0.1:{port}"
+
+    win = MainWindow(cfg, base, port, port_note)
     try:
         win.stackedWidget.currentChanged.connect(lambda _i: win._save_page())
     except Exception:  # noqa: BLE001
         pass
     win.show()
+    QTimer.singleShot(0, win.restore_page)
     return app.exec()

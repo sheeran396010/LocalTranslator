@@ -43,6 +43,7 @@ class Overlay(QWidget):
 
         self._start: QPoint | None = None
         self._cur: QPoint | None = None
+        self._finished = False
 
     # ---------- 绘制 ----------
     def paintEvent(self, _ev) -> None:  # noqa: N802
@@ -66,13 +67,6 @@ class Overlay(QWidget):
             p.setPen(QColor(64, 180, 255))
             p.drawText(sel.adjusted(4, -20, 4, 0), Qt.AlignLeft | Qt.AlignBottom, size)
 
-        if self._start is None:
-            p.setPen(QColor(255, 255, 255))
-            p.drawText(
-                self.rect().adjusted(0, 40, 0, 0),
-                Qt.AlignHCenter | Qt.AlignTop,
-                "拖动框选要翻译的区域    ·    Esc 取消",
-            )
         p.end()
 
     def _sel_rect(self) -> QRect | None:
@@ -98,23 +92,36 @@ class Overlay(QWidget):
         self._cur = ev.position().toPoint()
         sel = self._sel_rect().intersected(self.rect())
         self._start = None
-        self.close()
         if sel is not None and sel.width() > 6 and sel.height() > 6:
-            self.selected.emit(
-                (
-                    int(sel.x() * self.dpr),
-                    int(sel.y() * self.dpr),
-                    int(sel.width() * self.dpr),
-                    int(sel.height() * self.dpr),
-                )
+            box = (
+                int(sel.x() * self.dpr),
+                int(sel.y() * self.dpr),
+                int(sel.width() * self.dpr),
+                int(sel.height() * self.dpr),
             )
+            self._finished = True
+            self.close()
+            self.selected.emit(box)
         else:
-            self.canceled.emit()
+            self._cancel()
+
+    def _cancel(self) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        self.close()
+        self.canceled.emit()
 
     def keyPressEvent(self, ev) -> None:  # noqa: N802
         if ev.key() == Qt.Key_Escape:
-            self.close()
+            self._cancel()
+
+    def closeEvent(self, ev) -> None:  # noqa: N802
+        # Alt+F4 或其它系统关闭方式也必须让主窗口恢复，不能只关遮罩不发信号
+        if not self._finished:
+            self._finished = True
             self.canceled.emit()
+        super().closeEvent(ev)
 
     def showEvent(self, ev) -> None:  # noqa: N802
         super().showEvent(ev)

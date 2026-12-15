@@ -11,11 +11,16 @@ runtime/
 *.gguf
 *.safetensors
 *.onnx
+!app/vad/*.onnx
+!app/spk/*.onnx
 
 # ---------- 运行时生成的本地文件 ----------
 settings.json
 selftest_report.txt
+lt_selftest_*.png
+tests/shot_*.png
 *.log
+build/pyc_check/
 
 # ---------- 开发环境 ----------
 .venv/

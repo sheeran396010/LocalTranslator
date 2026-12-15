@@ -185,7 +185,10 @@
   恢复默认：删掉 settings.json 再启动即可（history.json 是历史记录，删了即清空）。
 
 【换模型】
-  当前自带：models\Hy-MT3-1.8B-Q4_K_M.gguf（腾讯 Hy-MT3，Q4_K_M，约 1.29 GB）
+  GitHub Release 压缩包不包含翻译模型（请从
+  https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF 下载
+  Hy-MT3-1.8B-Q4_K_M.gguf，约 1.29 GB，放入 models\ 目录）。
+  若你使用的是包含模型的完整安装包，则无需此步。
   把新的 .gguf 放进 models\ 目录即可（同名覆盖，或删掉旧的）。
   程序会选「修改时间最新」的那个 .gguf，换完重启即可。
   注意：必须是 Hunyuan dense 架构的 GGUF，例如 Hy-MT1.5 / Hy-MT3 系列；

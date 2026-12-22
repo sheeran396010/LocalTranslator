@@ -60,7 +60,7 @@ _（截图待补充）_
 ### 方式一：使用打包好的发行版（推荐）
 
 1. 下载/解压发行包，得到 `LocalTranslator\` 文件夹
-2. 将额外下载的hy3模型放入models文件夹
+2. 将额外下载的[tencent/Hy-MT3-1.8B-GGUF](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF)模型放入models文件夹
 3. 双击 `LocalTranslator.exe`
 4. 首次启动会自动拉起内置推理服务（约 8–10 秒），右上角状态变为「服务就绪」
 

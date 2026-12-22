@@ -155,6 +155,8 @@ $licenses = Join-Path $repoRoot 'licenses'
 if (Test-Path $licenses) {
     Copy-Item -LiteralPath $licenses -Destination (Join-Path $out 'licenses') -Recurse -Force
 }
+$iconPng = Join-Path $PSScriptRoot 'app_icon.png'
+if (Test-Path $iconPng) { Copy-Item -LiteralPath $iconPng -Destination $out -Force }
 
 $size = (Get-ChildItem $out -Recurse -File | Measure-Object Length -Sum).Sum / 1MB
 Write-Host ''

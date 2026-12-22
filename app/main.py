@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""本地截图翻译 · 入口
+"""猫抓翻译 · 入口
 
     LocalTranslator.exe              -> 启动 Fluent 界面
     LocalTranslator.exe --selftest   -> 无界面全链路自检

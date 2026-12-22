@@ -1,12 +1,12 @@
-# HANDOFF · 本地截图翻译（LocalTranslator）
+# HANDOFF · 猫抓翻译（LocalTranslator）
 
 > 面向接手改代码的人（或 AI）。目标：**十分钟内知道这东西是什么、代码在哪、怎么跑、别踩哪些坑**。
 > 面向用户的介绍看 `README.md`，版本变化看 `CHANGELOG.md`，这份只讲"接手需要知道的"。
 >
-> 最后更新：2026-12-16 ｜ 版本 **1.6.19**
+> 最后更新：2026-12-22 ｜ 版本 **1.6.20.1**
 >
-> 近期改动（1.6.19）：实时/单次两个浮窗透明度合并为一个「悬浮窗透明度」；旧配置自动迁移。
-> 细节见 `CHANGELOG.md`。
+> 近期改动（1.6.20）：应用名改为「猫抓翻译」，换正式图标（`build/app_icon.png` →
+> `build/app.ico` 七档多帧）；exe 名仍是 `LocalTranslator.exe`。细节见 `CHANGELOG.md`。
 
 ---
 

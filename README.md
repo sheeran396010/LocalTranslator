@@ -1,8 +1,8 @@
 <div align="center">
 
-# LocalTranslator · 本地截图翻译
+# 猫抓翻译 · LocalTranslator
 
-**截图即译 · 实时字幕 · 六语互译 · 全程离线，不上传任何画面或文本**
+**截图即译 · 实时字幕 · 语音翻译 · 六语互译 · 全程离线，不上传任何画面或文本**
 
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-lightgrey)
@@ -13,16 +13,19 @@
 ---
 
 > 接手开发 / 继续迭代？先看 **[HANDOFF.md](HANDOFF.md)**（模块地图、构建测试、必须知道的坑）。
-> 版本变化见 [CHANGELOG.md](CHANGELOG.md)。当前版本 **1.6.19**。
+> 版本变化见 [CHANGELOG.md](CHANGELOG.md)。当前版本 **1.6.20.1**。
 
 <!-- TODO(作者补充): 这里写项目的由来 / 一句话亮点 / 演示 GIF。README 其余部分同样可自由增删 -->
 
 ## 功能特性
 
+> 说明：应用显示名是 **猫抓翻译**；仓库名、可执行文件名仍是 `LocalTranslator`
+> （`LocalTranslator.exe`），配置目录与历史文件也沿用旧名，老用户可原地升级。
+
 | 功能 | 说明 |
 |---|---|
 | **框选翻译** | `Alt+Q` 框选屏幕任意区域 → OCR → 本地模型翻译，结果在**贴着选区的浮窗**里显示 |
-| **实时翻译** | `Alt+Z` 框选一块区域后弹出独立浮窗，内容变化时自动重新翻译；默认 `Alt+X` 暂停、`Alt+C` 退出 |
+| **实时翻译** | `Alt+R` 框选一块区域后弹出独立浮窗，内容变化时自动重新翻译；默认 `Alt+P` 暂停、`Alt+W` 退出 |
 | **自动暂停** | 画面长时间不变（默认 60 秒）自动停掉 OCR 省 CPU，浮窗底部提示「翻译已暂停」；画面一变立即恢复 |
 | **上一段对照** | 实时浮窗里同时显示「最新译文」与灰色小字的「上一段」，滚动字幕也能接上下文 |
 | **文本翻译** | 截图页左侧可直接粘贴文字翻译，`Ctrl+Enter` 触发 |

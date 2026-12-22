@@ -1,8 +1,8 @@
 # UTF-8
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 6, 19, 0),
-    prodvers=(1, 6, 19, 0),
+    filevers=(1, 6, 20, 1),
+    prodvers=(1, 6, 20, 1),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -16,14 +16,14 @@ VSVersionInfo(
         '080404B0',
         [
           StringStruct('CompanyName', '虎腾猫跃'),
-          StringStruct('FileDescription', '本地截图翻译 LocalTranslator'),
-          StringStruct('FileVersion', '1.6.19.0'),
+          StringStruct('FileDescription', '猫抓翻译'),
+          StringStruct('FileVersion', '1.6.20.1'),
           StringStruct('InternalName', 'LocalTranslator'),
           StringStruct('LegalCopyright', 'Copyright (C) 2026 虎腾猫跃  |  GPL-3.0'),
           StringStruct('OriginalFilename', 'LocalTranslator.exe'),
-          StringStruct('ProductName', 'LocalTranslator'),
-          StringStruct('ProductVersion', '1.6.19.0'),
-          StringStruct('Comments', '截图即译 / 实时翻译 / 六语互译，全程本地离线')
+          StringStruct('ProductName', '猫抓翻译'),
+          StringStruct('ProductVersion', '1.6.20.1'),
+          StringStruct('Comments', '截图即译 / 实时翻译 / 语音翻译，全程本地离线')
         ]
       )
     ]),

@@ -22,8 +22,8 @@ import os
 import sys
 from pathlib import Path
 
-APP_NAME = "本地截图翻译"
-APP_VERSION = "1.6.19"
+APP_NAME = "猫抓翻译"
+APP_VERSION = "1.6.20.1"
 DEFAULT_PORT = 8080
 
 
@@ -36,6 +36,16 @@ def app_dir() -> Path:
     if is_frozen():
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent
+
+
+def app_icon_file() -> Path | None:
+    """窗口图标用的 PNG：打包后在 exe 旁，开发时在 build/ 下。"""
+    root = app_dir()
+    return _first_file([
+        root / "app_icon.png",
+        root / "build" / "app_icon.png",
+        root.parent / "build" / "app_icon.png",
+    ])
 
 
 def _first_file(cands: list[Path]) -> Path | None:

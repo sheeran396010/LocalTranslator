@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """成品 exe 的 P0 验收（真机、真进程）。
 
     python tests\\verify_build.py [--exe 路径]
@@ -22,6 +22,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_EXE = ROOT / "dist" / "LocalTranslator" / "LocalTranslator.exe"
+# 窗口标题前缀；改应用名时只需要改这里
+APP_TITLE = "猫抓翻译"
 
 u32 = ctypes.WinDLL("user32", use_last_error=True)
 u32.EnumWindows.argtypes = [
@@ -211,7 +213,7 @@ def make_p0_4(exe: Path):
         p1 = subprocess.Popen([str(exe)])
         hwnd = None
         try:
-            hwnd = wait_window("本地截图翻译", 90)
+            hwnd = wait_window(APP_TITLE, 90)
             assert hwnd, "第一个实例 90 秒内没有出现窗口"
             time.sleep(3)  # 让它把服务拉起来，确保第二个实例要面对"已在运行"
 
@@ -227,7 +229,7 @@ def make_p0_4(exe: Path):
             assert len(pids) == 1, f"应当只剩 1 个进程，实际 {len(pids)}: {pids}"
 
             # 再启动一次，确认窗口还在（没被第二个实例弄没）
-            assert windows("本地截图翻译"), "已有窗口消失了"
+            assert windows(APP_TITLE), "已有窗口消失了"
         finally:
             if hwnd:
                 u32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
@@ -261,7 +263,7 @@ def make_p0_6(exe: Path):
             stderr=subprocess.DEVNULL,
         )
 
-        hwnd = wait_window("本地截图翻译", 120, cls="ConsoleWindowClass")
+        hwnd = wait_window(APP_TITLE, 120, cls="ConsoleWindowClass")
         assert hwnd, "没有自动创建控制台窗口（双击场景看不到输出）"
         print("   检测到自检控制台窗口")
 

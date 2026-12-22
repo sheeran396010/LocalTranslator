@@ -93,6 +93,7 @@ def test_pages() -> None:
         assert "auto" not in src_codes, src_codes
         assert win.asr_page.combo_src.currentData() == cfg.get("asr_language") == "zh"
         assert win.asr_page.combo_tgt.currentData() == cfg.get("speech_target") == "zh"
+        assert win.asr_page.pill.text() == "● 未加载", win.asr_page.pill.text()
         win.asr_page.combo_src.setCurrentIndex(1)     # English
         assert cfg.get("asr_language") == "en"
         win.asr_page.combo_src.setCurrentIndex(0)

@@ -895,13 +895,17 @@ def _acquire_single_instance() -> bool:
 
 
 def run_gui() -> int:
+    from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import QApplication as _QApp
 
     if not _acquire_single_instance():
         return 0
 
     app = _QApp(sys.argv)
-    app.setApplicationName("LocalTranslator")
+    app.setApplicationName(paths.APP_NAME)
+    icon_file = paths.app_icon_file()
+    if icon_file is not None:
+        app.setWindowIcon(QIcon(str(icon_file)))
     cfg = settings_mod.Settings()
 
     port, port_note = server.resolve_port(DEFAULT_PORT)

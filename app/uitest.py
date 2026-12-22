@@ -54,7 +54,7 @@ def _font(path: str, size: int):
 def build_fake_shot() -> capture.Shot:
     img = Image.new("RGB", (1000, 420), (250, 249, 246))
     d = ImageDraw.Draw(img)
-    d.text((30, 22), "本地截图翻译 · 界面验证", font=_font("C:/Windows/Fonts/msyh.ttc", 25), fill=(20, 20, 20))
+    d.text((30, 22), "猫抓翻译 · 界面验证", font=_font("C:/Windows/Fonts/msyh.ttc", 25), fill=(20, 20, 20))
     d.text((30, 82), "这台机器上的翻译模型完全在本地运行，", font=_font("C:/Windows/Fonts/msyh.ttc", 17), fill=(30, 30, 30))
     d.text((30, 110), "截图内容不会被上传到任何服务器。", font=_font("C:/Windows/Fonts/msyh.ttc", 17), fill=(30, 30, 30))
     d.text((30, 172), "All inference happens on the local GPU.", font=_font("C:/Windows/Fonts/segoeui.ttf", 16), fill=(40, 40, 40))

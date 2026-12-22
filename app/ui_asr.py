@@ -115,8 +115,9 @@ class AsrPage(QWidget):
         top.addWidget(self.tgt_label)
         top.addWidget(self.combo_tgt)
         top.addStretch(1)
-        self.pill = CaptionLabel("● 就绪", self)
-        self.pill.setStyleSheet(PILL_STYLE["ok"])
+        # 语音模型在点击「开始翻译」后才加载，初始状态不能显示「就绪」
+        self.pill = CaptionLabel("● 未加载", self)
+        self.pill.setStyleSheet(PILL_STYLE["wait"])
         top.addWidget(self.pill, 0, Qt.AlignVCenter)
         v.addLayout(top)
 
@@ -250,7 +251,8 @@ class AsrPage(QWidget):
         self._set_controls_enabled(True)
         self.btn_start.setEnabled(True)
         self.btn_start.setText("开始翻译")
-        self._set_pill("ok", "● 就绪")
+        # 空闲时 ASR 模型已卸载（或尚未加载），不能显示「就绪」
+        self._set_pill("wait", "● 未加载")
 
     def _on_server(self, ok: bool, msg: str) -> None:
         try:
